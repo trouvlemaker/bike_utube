@@ -1,0 +1,773 @@
+강의안: 유튜브 데이터로 보는 라스트마일(공유자전거·e-바이크) 트렌드 리서치 서비스 만들기
+목표: 제공된 코드 베이스를 확장/일반화하여 유튜브 데이터 기반 시장 트렌드 & 사용자 피드백 리서치 서비스(라스트마일 이동수단: 공유자전거·e-바이크·전동킥보드 등)를 설계·구현·평가·배포까지 끝내는 실습형 워크숍.
+
+0) 제공되는 코드
+#필수로 설치해야하 할 라이브러리
+!pip install langchain
+!pip install langchain_openai
+!pip uninstall typing_extensions --yes
+!pip install --force-reinstall typing-extensions==4.5
+!pip install -U langchain-community
+!pip install python-dotenv
+!pip install langchainhub
+!pip install youtube-transcript-api
+!pip install google-api-python-client
+!pip install isodate
+
+!pip install azure-identity
+!pip install openai
+
+# COMMAND ----------
+
+# 상황에 따라 설치해야 할 라이브러리
+# !pip install google-auth google-auth-oauthlib google-auth-httplib2
+# !pip install requests
+# !pip install youtube-transcript-api
+# !pip install --upgrade google-api-python-client
+# !pip install google-auth-oauthlib
+
+# COMMAND ----------
+
+dbutils.library.restartPython()
+
+# COMMAND ----------
+
+from googleapiclient.discovery import build
+import requests
+import os
+import pandas as pd
+from youtube_transcript_api import YouTubeTranscriptApi
+import json
+from dotenv import load_dotenv
+from langchain import hub
+from langchain_openai import ChatOpenAI
+from langchain_openai import AzureOpenAI
+from langchain_openai import AzureChatOpenAI
+from langchain_core.output_parsers import JsonOutputParser
+from langchain.callbacks.base import BaseCallbackHandler
+from datetime import datetime, timedelta
+import isodate
+#from langchain.document_loaders import WebBaseLoader
+
+from azure.identity import DefaultAzureCredential, get_bearer_token_provider
+from openai import AzureOpenAI
+
+load_dotenv()
+
+# COMMAND ----------
+
+# YouTube Data API 설정
+utube_api_key = os.getenv("UTUBE_API_KEY")
+youtube = build('youtube', 'v3', developerKey = utube_api_key)
+
+# COMMAND ----------
+
+def convert_duration(duration):
+    parsed_duration = isodate.parse_duration(duration)
+    total_seconds = int(parsed_duration.total_seconds())
+    hours, remainder = divmod(total_seconds, 3600)
+    minutes, seconds = divmod(remainder, 60)
+    if hours > 0:
+        return f"{hours}h {minutes}m {seconds}s"
+    else:
+        return f"{minutes}m {seconds}s"
+
+def get_comments(video_id, max_results=5):
+    comments = []
+    comment_request = youtube.commentThreads().list(
+        part='snippet',
+        videoId=video_id,
+        maxResults=max_results,
+        textFormat='plainText',
+        order='relevance' # 좋아요 순으로 정렬
+    )
+    comment_response = comment_request.execute()
+
+    for item in comment_response['items']:
+        top_comment = item['snippet']['topLevelComment']['snippet']
+        comment_data = {
+            'authorDisplayName': top_comment['authorDisplayName'],
+            'textOriginal': top_comment['textOriginal'],
+            'likeCount': top_comment['likeCount'],
+            'publishedAfter': top_comment['publishedAt']
+        }
+        comments.append(comment_data)
+    
+    return comments
+
+def search_videos_by_keyword(keyword):
+    # 현재 날짜로부터 6개월 전 날짜 계산:
+    six_months_ago = (datetime.now() - timedelta(days=180)).isoformat("T") + "Z"
+    twelve_months_ago = (datetime.now() - timedelta(days=360)).isoformat("T") + "Z"
+
+    request = youtube.search().list(
+        part='snippet',
+        q=keyword,
+        type='video',
+        maxResults=20,
+        videoCaption='closedCaption',
+        videoDuration='medium',
+        publishedAfter = twelve_months_ago
+    )
+    response = request.execute()
+    
+    videos = []
+    for item in response['items']:
+        video_id = item['id']['videoId']
+        snippet = item['snippet']
+
+        # 동영상 통계 및 상세 정보 가져오기
+        video_request = youtube.videos().list(
+            part='statistics,contentDetails,snippet',
+            id=video_id
+        )
+        video_response = video_request.execute()
+        stats = video_response['items'][0]['statistics']
+        content_details = video_response['items'][0]['contentDetails']
+        full_snippet = video_response['items'][0]['snippet']
+       
+        # description을 \n\n 기준으로 자르기
+        full_description = full_snippet['description']
+
+        if '\n\n' in full_description:
+            description = full_description.split('\n\n',1)[0]
+       
+        video = {
+            'videoId': video_id,
+            'tiltle': snippet['title'],
+            'channelId': snippet['channelId'],
+            'description': description,
+            'channelTitle': snippet['channelTitle'],
+            'publishTime': snippet['publishTime'],
+            'url': f'https://www.youtube.com/watch?v={video_id}'
+        }
+
+        # Save the image from the 'high' thumbnail URL
+        image_url = snippet['thumbnails']['high']['url']
+        image_name = f"{video_id}.jpg"
+        save_path = "/Workspace/Users/kay240318.kim@lge.com/images"
+        image_path = os.path.join(save_path, image_name)
+        
+        response = requests.get(image_url)
+        with open(image_path, 'wb') as f:
+            f.write(response.content)
+
+        # 동영상 통계 정보 가져오기
+        video_request = youtube.videos().list(
+            part='statistics,contentDetails',
+            id=video_id
+        )
+        video_response = video_request.execute()
+        stats = video_response['items'][0]['statistics']
+        content_details = video_response['items'][0]['contentDetails']
+        
+        video.update({
+            'viewCount': stats.get('viewCount', 0),
+            'likeCount': stats.get('likeCount', 0),
+            'dislikeCount': stats.get('dislikeCount', 0),
+            'favoriteCount': stats.get('favoriteCount', 0),
+            'commentCount': stats.get('commentCount', 0),
+            'duration': convert_duration(content_details['duration']),
+            'comments': get_comments(video_id)
+        })
+        
+        videos.append(video)
+
+    utube_videos_df = pd.DataFrame(videos)
+    
+    return videos, utube_videos_df
+
+# COMMAND ----------
+
+utube_videos_json, utube_videos_df = search_videos_by_keyword('lg samsung tv comparison')
+
+# COMMAND ----------
+
+utube_videos_df
+
+# COMMAND ----------
+
+utube_videos_json
+
+# COMMAND ----------
+
+def download_script_json(videos):
+    script_json = {}
+    for video in videos:
+        video_id = video['videoId']
+        transcript = YouTubeTranscriptApi.get_transcript(video_id, languages=['ko', 'en', 'pt', 'es', 'fr', 'it', 'de', 'nl', 'ru', 'ja', 'zh-Hans'])
+        text = ' '.join([item['text'] for item in transcript])
+        script_json[video_id] = text
+        utube_videos_subtitle_json = {k: v.replace('\n',' ').replace('\xa0',' ') for k, v in script_json.items()} 
+        utube_videos_subtitle_df = pd.DataFrame(list(utube_videos_subtitle_json.items()), columns=['videoId', 'subtitle'])
+    return utube_videos_subtitle_json, utube_videos_subtitle_df
+
+
+# COMMAND ----------
+
+# def download_script_json(videos, languages=['ko', 'en']):
+#     script_json = {}
+#     for video in videos:
+#         video_id = video['videoId']
+#         try:
+#             transcript = YouTubeTranscriptApi.get_transcript(video_id, languages=languages)
+#             text = ' '.join([item['text'] for item in transcript])
+#             script_json[video_id] = text
+#         except Exception as e:
+#             print(f"Error retrieving transcript for video {video_id}: {e}")
+#     utube_videos_subtitle_json = {k: v.replace('\n',' ').replace('\xa0',' ') for k, v in script_json.items()} 
+#     utube_videos_subtitle_df = pd.DataFrame(list(utube_videos_subtitle_json.items()), columns=['videoId', 'subtitle'])
+#     return utube_videos_subtitle_json, utube_videos_subtitle_df
+
+# COMMAND ----------
+
+# utube_videos_subtitle_json, utube_videos_subtitle_df = download_script_json(utube_videos_json, languages=['pt-BR', 'pt'])
+
+# COMMAND ----------
+
+utube_videos_subtitle_json, utube_videos_subtitle_df = download_script_json(utube_videos_json)
+
+# COMMAND ----------
+
+utube_videos_subtitle_json
+
+# COMMAND ----------
+
+utube_videos_subtitle_df
+
+# COMMAND ----------
+
+# # for chatopenapi
+# class StreamCallback(BaseCallbackHandler):
+#     def on_llm_new_token(self, token, **kwargs):
+#         print(token, end="", flush=True)
+
+
+# prompt = hub.pull("kaykim/chain-of-density-korean")
+
+# # Create the chain, including
+# chain = (
+#     prompt
+#     | ChatOpenAI(
+#         temperature=0,
+#         model="gpt-4-turbo",
+#         #model="gpt-3.5-turbo",
+#         streaming=True,
+#         callbacks=[StreamCallback()],
+#     )
+#     | JsonOutputParser()
+#     #| (lambda x: x[-1]["Denser_Summary"])
+# )
+
+
+# COMMAND ----------
+
+# # prompt message to use client.chat.completions.create
+# def create_system_message(wc:500, sc:25):
+#     if sc > 1:
+#         sc = f"{sc-1} - {sc}"
+
+#     message = [{
+#         "role": "system",
+#         "content": f"""I will provide you with piece of content (e.g. articles, papers, documentation, etc.)
+
+#         You will generate increasingly concise, entity-dense summaries of the content.
+
+#         Repeat the following 2 steps 5 times.
+
+#         Step 1. Identify 1-3 informative Entities (";" delimited) from the Article which are missing from the previously generated summary.
+
+#         Step 2. Write a new, denser summary of identical length which covers every entity and detail from the previous summary plus the Missing Entities.
+
+#         A Missing Entity is:
+
+#         Relevant: to the main story.
+#         Specific: descriptive yet concise (5 words or fewer).
+#         Novel: not in the previous summary.
+#         Faithful: present in the content piece.
+#         Anywhere: located anywhere in the Article.
+
+#         Guidelines:
+
+#         The first summary should be long ({sc} sentences, -{wc} words) yet highly non-specific, containing little information beyond the entities marked as missing. Use overly verbose language and fillers (e.g., "this article discusses") to reach -{wc} words.
+#         Make every word count: re-write the previous summary to improve flow and make space for additional entities.
+#         Make space with fusion, compression, and removal of uninformative phrases like "the article discusses".
+#         The summaries should become highly dense and concise yet self-contained, e.g., easily understood without the Article.
+#         Missing entities can appear anywhere in the new summary.
+#         Never drop entities from the previous summary. If space cannot be made, add fewer new entities.
+#         Remember, use the exact same number of words for each summary.
+#         Answer in JSON. The JSON should be a list (length 5) of dictionaries whose keys are "Missing_Entities" and "Denser_Summary"."""}]
+#     return message
+
+# COMMAND ----------
+
+class StreamCallback(BaseCallbackHandler):
+    def on_llm_new_token(self, token, **kwargs):
+        print(token, end="", flush=True)
+
+
+prompt = hub.pull("kaykim/chain-of-density-korean")
+
+# # for AzureOpenAI
+# client = AzureOpenAI(
+#   azure_endpoint = os.getenv("AZURE_OPENAI_ENDPOINT"), 
+#   api_key=os.getenv("AZURE_OPENAI_API_KEY"),  
+#   api_version="2024-02-01"
+# )
+
+# response = client.chat.completions.create(
+#     model="gpt-4o",
+#     messages = create_system_message(500, 25)
+# )
+
+# # for AzureChatOpenAI
+# Create the chain, including
+chain = (
+    prompt
+    | AzureChatOpenAI(
+        azure_endpoint = os.getenv("AZURE_OPENAI_ENDPOINT"), 
+        api_key=os.getenv("AZURE_OPENAI_API_KEY"),  
+        azure_deployment="gpt-4o", # deployment ID를 사용합니다.
+        api_version="2024-02-01",
+        temperature=0,
+        streaming=True,
+        callbacks=[StreamCallback()],
+    )
+    | JsonOutputParser()
+    #| (lambda x: x[-1]["Denser_Summary"])
+)
+
+
+# COMMAND ----------
+
+def cod_summarize():
+    cod_summaries = {}
+    for video_id, subtitle in  utube_videos_subtitle_json.items(): 
+        cod_summary = chain.invoke({"ARTICLE": subtitle})
+        cod_summaries[video_id] = cod_summary
+
+    new_cod_summaries = {}
+
+    for key, values in cod_summaries.items():
+        new_entries = {}
+        for i, value in enumerate(values, 1):
+            if 'Missing_Entities' in value:
+                new_entries[f'Missing_Entities_{i}'] = value['Missing_Entities']
+            else:
+                new_entries[f'Missing_Entities_{i}'] = None  # Or any default value you prefer
+
+            if 'Denser_Summary' in value:
+                new_entries[f'Denser_Summary_{i}'] = value['Denser_Summary']
+            else:
+                new_entries[f'Denser_Summary_{i}'] = None  # Or any default value you prefer
+        new_cod_summaries[key] = new_entries
+
+    cod_summaries_df = pd.DataFrame(new_cod_summaries).T
+    cod_summaries_df.reset_index(inplace=True)
+    cod_summaries_df.rename(columns={'index': 'videoId'}, inplace=True)
+
+    return new_cod_summaries, cod_summaries_df
+
+# COMMAND ----------
+
+cod_summarise_json, cod_summarize_df = cod_summarize()
+
+# COMMAND ----------
+
+cod_summarize_df
+
+
+# COMMAND ----------
+
+utube_videos_subtitle_df
+
+# COMMAND ----------
+
+utube_videos_df
+
+# COMMAND ----------
+
+# 데이터프레임 조인 (공통 컬럼 'videoId' 기준)
+cod_summaries_final_df = utube_videos_df.merge(utube_videos_subtitle_df, on='videoId', how='left') \
+                           .merge(cod_summarize_df, on='videoId', how='left')
+
+# 결과 출력
+cod_summaries_final_df
+
+# COMMAND ----------
+
+# cod_summaries_final_df = cod_summaries_final_df.replace('\u200b', '', regex=True)
+# cod_summaries_final_df.to_csv('cod_summaries_final.csv', index = False, encoding='cp949')
+
+# COMMAND ----------
+
+utube_videos_subtitle_json
+
+# COMMAND ----------
+
+from langchain_core.prompts import ChatPromptTemplate
+from langchain_core.pydantic_v1 import BaseModel, Field
+from langchain_openai import ChatOpenAI
+
+# COMMAND ----------
+
+tagging_prompt = ChatPromptTemplate.from_template(
+    """
+Extract the desired information from the following passage.
+
+Only extract the properties mentioned in the 'Classification' function.
+
+Passage:
+{input}
+"""
+)
+
+
+class Classification(BaseModel):
+    sentiment: str = Field(
+        description = "Describe whether you evaluate LG Electronics TV positively, negatively, or neutrally compared to Samsung and Sony TVs.",
+        enum = ["Positive", "Negative", "neutral"])
+    sentimental_scale: int = Field(
+        description = "describe your positive or negative evaluation of LG Electronics TV in numbers. -5 is the most negative evaluation, 0 is neutral, and 5 is the most positive evaluation compared to Samsung and Sony TVs.",
+        enum = [-5, -4, -3, -2, -1, 0, 1, 2, 3 , 4, 5]
+    )
+    reason: str = Field(
+        description="describe the specific reasons behind your explanation of the sentimental_scale that you managed to deduce from the report.Use only KOREAN language to reply")
+
+
+# # LLM for ChatOpenAI
+# llm = ChatOpenAI(temperature=0, model="gpt-4-turbo-preview").with_structured_output(
+#     Classification
+# )
+
+
+# LLM for AzureChatOpenAI
+llm = AzureChatOpenAI(
+    azure_endpoint = os.getenv("AZURE_OPENAI_ENDPOINT"), 
+    api_key=os.getenv("AZURE_OPENAI_API_KEY"),  
+    azure_deployment="gpt-4o", # deployment ID를 사용합니다.
+    api_version="2024-02-01",
+    temperature=0,
+    ).with_structured_output(
+    Classification
+)
+
+tagging_chain = tagging_prompt | llm
+
+# COMMAND ----------
+
+tags_json = {}
+
+for k, v in utube_videos_subtitle_json.items():
+    tags = tagging_chain.invoke({"input": v})
+    tags_json[k] = tags
+    
+
+# COMMAND ----------
+
+tags_json
+
+# COMMAND ----------
+
+# 데이터를 변환하여 데이터프레임 생성
+tags_dict = {key: vars(value) for key, value in tags_json.items()}
+tags_df = pd.DataFrame.from_dict(tags_dict, orient='index').reset_index().rename(columns={'index':'videoId'})
+
+
+# COMMAND ----------
+
+tags_df
+
+# COMMAND ----------
+
+cod_summaries_tagged_df = cod_summaries_final_df.merge(tags_df, on='videoId', how='left')
+cod_summaries_tagged_df
+
+# COMMAND ----------
+
+cod_summaries_tagged_df['reason'][0]
+
+# COMMAND ----------
+
+cod_summaries_tagged_df['sentimental_scale'][18]
+
+# COMMAND ----------
+
+cod_summaries_tagged_df['reason'][18]
+
+# COMMAND ----------
+
+# import re
+
+# def remove_special_characters(text):
+#     # Define a pattern to match various special characters including \u20e3
+#     emoji_pattern = re.compile(
+#         "["
+#         "\U0001F600-\U0001F64F" # emoticons
+#         "\U0001F300-\U0001F5FF" # symbols & pictographs
+#         "\U0001F680-\U0001F6FF" # transport & map symbols
+#         "\U0001F700-\U0001F77F" # alchemical symbols
+#         "\U0001F780-\U0001F7FF" # Geometric Shapes Extended
+#         "\U0001F800-\U0001F8FF" # Supplemental Arrows-C
+#         "\U0001F900-\U0001F9FF" # Supplemental Symbols and Pictographs
+#         "\U0001FA00-\U0001FA6F" # Chess Symbols
+#         "\U0001FA70-\U0001FAFF" # Symbols and Pictographs Extended-A
+#         "\U00002702-\U000027B0" # Dingbats
+#         "\uFE0F" # Variation Selector-16
+#         "\u20E3" # Combining Enclosing Keycap
+#         "£" # Add the £ symbol
+#         "]+", flags=re.UNICODE)
+#     return emoji_pattern.sub(r'', text)
+
+# # Apply the function to each cell in the dataframe
+# cod_summaries_tagged_df = cod_summaries_tagged_df.replace('\u200b', '', regex=True)
+# cod_summaries_tagged_df = cod_summaries_tagged_df.applymap(lambda x: remove_special_characters(str(x)))
+# cod_summaries_tagged_df.to_csv('cod_summaries_tagged.csv', index=False, encoding='cp949')
+
+# COMMAND ----------
+
+import re
+
+def remove_special_characters(text):
+    # Define a pattern to match various special characters including \u20e3
+    emoji_pattern = re.compile(
+        "["
+        "\U0001F600-\U0001F64F" # emoticons
+        "\U0001F300-\U0001F5FF" # symbols & pictographs
+        "\U0001F680-\U0001F6FF" # transport & map symbols
+        "\U0001F700-\U0001F77F" # alchemical symbols
+        "\U0001F780-\U0001F7FF" # Geometric Shapes Extended
+        "\U0001F800-\U0001F8FF" # Supplemental Arrows-C
+        "\U0001F900-\U0001F9FF" # Supplemental Symbols and Pictographs
+        "\U0001FA00-\U0001FA6F" # Chess Symbols
+        "\U0001FA70-\U0001FAFF" # Symbols and Pictographs Extended-A
+        "\U00002702-\U000027B0" # Dingbats
+        "\uFE0F" # Variation Selector-16
+        "\u20E3" # Combining Enclosing Keycap
+        "£" # Add the £ symbol
+        "\xa0" # Non-breaking space
+        "\u2013"
+        "\xc1"
+        "\xe3"
+        "\xea"
+        "\xe9"
+        "\xe7"
+        "\xf3"
+        "\xe1"
+        "\xf4"
+        "\xed"
+        "\xc9"
+        "\xfa"
+        "\xa9"
+        "\u21aa"
+        "]+", flags=re.UNICODE)
+    return emoji_pattern.sub(r'', text)
+
+# Load your DataFrame here
+# cod_summaries_tagged_df = pd.read_csv('your_input_file.csv')
+
+# Apply the function to each cell in the dataframe
+cod_summaries_tagged_df = cod_summaries_tagged_df.replace('\u200b', '', regex=True)
+cod_summaries_tagged_df = cod_summaries_tagged_df.applymap(lambda x: remove_special_characters(str(x)))
+
+# Save the cleaned DataFrame to a CSV file with utf-8 encoding
+cod_summaries_tagged_df.to_csv('cod_summaries_tagged.csv', index=False, encoding='cp949')
+
+
+# COMMAND ----------
+
+from langchain_core.messages import HumanMessage
+
+# COMMAND ----------
+
+df=pd.read_csv('/Workspace/Users/kay240318.kim@lge.com/cod_summaries_tagged.csv', encoding='cp949')
+
+# COMMAND ----------
+
+import openai
+from langchain_core.messages import HumanMessage
+# import pandas as pd
+# from dotenv import load_dotenv
+import os
+
+# .env 파일 로드
+load_dotenv()
+
+# # Azure OpenAI 설정
+# openai.api_key = os.getenv('AZURE_OPENAI_API_KEY')
+# openai.api_base = os.getenv('AZURE_OPENAI_ENDPOINT')
+# openai.api_type = 'azure'
+# openai.api_version = '2023-03-15-preview'
+
+
+
+def translate_text(text, target_language='ko'):
+
+    # LLM for AzureChatOpenAI
+    llm = AzureChatOpenAI(
+    azure_endpoint = os.getenv("AZURE_OPENAI_ENDPOINT"), 
+    api_key=os.getenv("AZURE_OPENAI_API_KEY"),  
+    azure_deployment="gpt-4o", # deployment ID를 사용합니다.
+    api_version="2024-02-01",
+    temperature=0,
+    )
+
+    message = HumanMessage(content=f"Translate the following text to {target_language}: {text}")
+    try:
+        response = llm.invoke([message])
+        return response.content
+    except Exception as e:
+        return str(e)
+
+# description 컬럼을 한국어로 번역
+df['description_ko'] = df['description'].apply(lambda x: translate_text(x, 'ko'))
+
+
+# COMMAND ----------
+
+import re
+
+def extract_text_original(comment_str):
+    pattern = r"'textOriginal': '([^']*)'"
+    matches = re.findall(pattern, comment_str)
+    return matches
+
+df['textOriginals'] = df['comments'].apply(extract_text_original)
+df['textOriginals'] = df['textOriginals'].apply(lambda x: [text.replace('[', '').replace(']', '') for text in x])
+
+df['textOriginals_ko'] = df['textOriginals'].apply(lambda x: translate_text(x, 'ko'))
+df
+
+# COMMAND ----------
+
+df['textOriginals_ko'][0]
+
+# COMMAND ----------
+
+df.to_csv('cod_summaries_tagged_20240724.csv', index=False, encoding='cp949')
+
+
+1) 대상 & 학습 성과 (Learning Outcomes)
+·      데이터/AI 실무자, 프로덕트/마케팅 리서처
+·      성과
+1.        YouTube Data API로 키워드/기간/언어 조건에 맞는 영상·통계·댓글 수집 파이프라인 구축
+2.        자막(Transcript) 수집 → Chain-of-Density 요약으로 핵심 이슈 자동 추출
+3.        도메인 맞춤 태깅 스키마(안전·가격·가용성·배터리·주차 등)로 정형화
+4.        월별 트렌드·브랜드 비교·이슈워드 추출 및 시각화/대시보드
+5.        데이터 품질/토픽-감성 평가, 프롬프트 가드레일, 크롤링/저작권/ToS 준수
+
+2) 전체 일정 (8h 기준)
+·      0:30 소개/목표/아키텍처
+·      1:30 Lab 1 YouTube 검색·메타데이터·댓글 수집(코드 확장)
+·      1:00 Lab 2 자막 수집·클린징·다국어 처리
+·      1:00 Lab 3 Chain-of-Density 요약 파이프라인
+·      1:00 Lab 4 도메인 태깅/감성 분류 스키마 & 구조화
+·      0:45 Lab 5 시계열/브랜드 비교 분석 & 시각화
+·      0:45 Lab 6 토픽 모델/키워드 추출(선택)
+·      0:30 Lab 7 간단 대시보드(스트림릿) & 산출물 정의
+·      0:30 품질/Eval, 윤리/법적 고려, 운영 팁, 질의응답
+
+3) 환경 셋업 & 사전 준비
+·      필수 라이브러리: (제공된 리스트 유지) langchain, langchain_openai, typing-extensions==4.5, langchain-community, python-dotenv, langchainhub, youtube-transcript-api, google-api-python-client, isodate, azure-identity, openai
+·      선택: google-auth 계열, requests
+·      플랫폼: Databricks/Colab/로컬 Jupyter (Databricks일 경우 dbutils.library.restartPython() 활용)
+·      키/환경변수: UTUBE_API_KEY, AZURE_OPENAI_ENDPOINT, AZURE_OPENAI_API_KEY
+·      쿼터/할당량 주의: YouTube Data API 요청 한도, videos().list 과다 호출 최소화(배치/필드 최소화)
+
+4) 시스템 아키텍처 (개요)
+[Keyword Strategy] → [YouTube Search API] → [Video/Stats/Thumbs]                                 ↘                              [Comments]                                 ↘                           [Transcripts]                                 ↘                 [CoD Summarization (AzureChatOpenAI)]                                 ↘                     [Domain Tagging (Pydantic)]                                 ↘               [Analytics: Trends/Comparisons/Topics]                                 ↘                [CSV + Dashboard + Report Templates]
+
+5) 키워드 전략 (라스트마일 도메인)
+·      베이스: "shared bike", "bike share", "e-bike share", "scooter share", "last mile"
+·      지역/브랜드 확장: "서울 자전거 따릉이", "카카오T 바이크", "Lime", "Bird", "Tier", "Dott"
+·      문제/이슈 키워드: "battery", "helmet", "parking", "safety", "price", "availability", "theft", "regulation"
+·      한국어/다국어 병행 쿼리 세트 구성, 최근 12개월 + 자막 포함/중간 길이 필터 유지
+
+6) Lab 1 — 검색/메타데이터/댓글 수집 (코드 확장 포인트)
+A. 함수 일반화
+·      search_videos_by_keyword(keyword) → search_videos_by_keywords(keywords: list, published_after_months=12, max_results=50)
+·      페이지네이션: search().list의 nextPageToken 루프 처리
+·      중복제거: videoId 기준 set 관리
+·      썸네일 저장: 예외/폴더 생성, 실패 시 스킵
+·      성능: videos().list는 최대 50개 id 배치 조회로 호출 수 최소화
+B. 메타데이터 스키마 제안
+·      videoId, title, channelId, channelTitle, publishTime, url, duration, viewCount, likeCount, commentCount, description[:500]
+C. 댓글 수집 개선
+·      get_comments(video_id, max_results=20, order='relevance')
+·      예외처리: 댓글 비활성/차단, 페이지네이션(nextPageToken) 옵션화
+·      출력: authorDisplayName, textOriginal, likeCount, publishedAt
+산출물: utube_videos_df.csv, comments_raw.jsonl
+
+7) Lab 2 — 자막 수집/클린징/다국어
+·      YouTubeTranscriptApi.get_transcript(video_id, languages=[...])
+·      예외처리: 자막 없음 → try/except로 로깅, 대체(자동자막 허용 여부)
+·      정규화: 줄바꿈/불가시 문자/이모지 제거(기 존재 정규식 함수 개선)
+·      다국어 전략: ko/en/ja/zh/es 등 우선순위 배열
+·      출력: transcripts_df(videoId, subtitle, lang?)
+
+8) Lab 3 — Chain-of-Density 요약 파이프라인
+·      제공된 hub.pull("kaykim/chain-of-density-korean") 활용
+·      배치 처리: rate-limit 대비 sleep·chunking, 실패 재시도
+·      출력 정규화: 5-스텝 요약을 wide-form으로 변환 (Denser_Summary_1..5, Missing_Entities_1..5)
+·      품질 팁: 기사·리뷰·브이로그 혼류 시 도메인 토큰(예: bike/scooter) 삽입 프롬프트
+
+9) Lab 4 — 도메인 태깅/감성 스키마 설계
+A. 다중 차원 스키마(Pydantic)
+·      modality : [Bike, E-Bike, E-Scooter, Mixed, Other]
+·      brand : [KakaoT, Ddareungi, Lime, Bird, Tier, Dott, 기타]
+·      geo : 자유 텍스트(도시/국가)
+·      topic : [Safety, Price, Availability, Battery, Parking, Maintenance, App/UX, Weather, Regulation]
+·      sentiment_overall : [-5..5]
+·      evidence : 핵심 근거 문장(한국어)
+B. 프롬프트 가이드
+·      입력: subtitle + 상단 description + 상위 comments
+·      출력: 위 스키마에 맞춘 구조화(JSON)
+·      주의: 과도한 추론 금지, 텍스트 근거에서만 판단
+
+10) Lab 5 — 분석 & 시각화
+·      시계열: publish month 기준 업로드량/조회수/평균 감성
+·      브랜드 비교: 브랜드별 긍·부정 비율, 토픽별 언급빈도 히트맵
+·      이슈 워드클라우드: 선택 라이브러리(wordcloud)
+·      지도화(선택): geo 필드가 있는 경우 도시 레벨 마커(예: Folium)
+
+11) Lab 6 — 대시보드 & 리포트 산출물
+·      Streamlit: 필터(브랜드, 지역, 기간, 토픽) + 카드형 요약 + 차트
+·      CSV/Parquet: *_final.csv(코드에 있는 cod_summaries_final_df, cod_summaries_tagged_df 확장)
+·      정기 리포트 템플릿: 월간 인사이트(Top 5 이슈, 브랜드별 NPS proxy, 개선요청 상위)
+
+12) 코드 개선 체크리스트 (기반 코드 대비)
+☐         검색: 다중 키워드 + 페이지네이션 + 배치 videos().list
+☐         자막: 언어 우선순위 + 예외처리 + 클린징 함수 통합
+☐         요약: 재시도/백오프, 실패 로깅, 결과 정규화
+☐         태깅: 도메인 스키마 반영(Pydantic) + 근거 문장 추출
+☐         번역: 필요 컬럼만 배치 번역(비용 절감), 캐시 활용
+☐         저장: UTF-8(SIG)/CP949 선택 저장 옵션, 이모지/제어문자 제거 공통 함수
+☐         성능: 멀티프로세싱(선택), API 호출 최소화
+
+13) 평가(퀄리티) & 가드레일
+·      샘플 정답셋 수작업 라벨 50~100개 → 감성/토픽 F1
+·      요약 사실성 체크리스트: 원문 대비 누락/환각 여부
+·      프롬프트 회귀 테스트(샘플 20개 고정) → 변경 전후 출력 비교
+·      검토 루프: 상위 이슈/브랜드 인사이트는 휴먼 인더루프 승인
+
+14) 산출물(Deliverables)
+·      videos.csv, comments.jsonl, transcripts.csv
+·      summaries_cod.csv (5단계 밀도 요약 포함)
+·      tags_lastmile.csv (도메인 태깅/감성)
+·      insights_report_[YYYY-MM].md/pdf (자동 생성 초안)
+·      간단 Streamlit 대시보드 스크립트
+
+15) 과제 & 확장 아이디어
+·      과제 #1: 서울 vs 해외(도시 1곳) 브랜드별 이슈 비교 리포트
+·      과제 #2: Safety/Price 두 토픽만 고정해 월간 트렌드 심층 분석
+·      확장: 뉴스/커뮤니티(레딧, 네이버카페) 멀티소스, 비디오 내용 임베딩 유사 검색
+
+18) 트러블슈팅(자주 발생)
+·      typing-extensions 버전 충돌 → 제공된 고정 버전 사용
+·      videos().list 과다 호출 오류 → ID 배치화, 필드 최소화
+·      자막 없음/언어 미스 → 언어 배열 확장, 자동자막 허용 여부 확인
+·      CSV 인코딩 깨짐 → UTF-8-SIG/CP949 옵션, 이모지 제거
+
+
+19) 마무리
+·      본 강의안은 제공된 코드를 라스트마일 도메인에 맞게 일반화·모듈화하여 실무 친화적 리서치 서비스로 끌어올리는 로드맵입니다. 다음 차수에서는 리포트 자동 생성 템플릿과 Streamlit 대시보드 샘플을 함께 배포해 완성도를 높입니다.
